@@ -7,9 +7,44 @@ helm:
 
   repo: https://charts.loft.sh
 
+  # Pin the chart: the version is not pinned upstream and any values change below
+  # triggers a helm upgrade, which would otherwise resolve to the latest chart
+  # (0.3.0-beta.5) and silently move the operator to a beta.
+  version: 0.2.2
+
   force: false
 
   timeoutSeconds: 0
+
+  values:
+    # The operator image is served with an incomplete webpack toolchain, so every
+    # JsPolicy fails to bundle and its MutatingWebhookConfiguration gets deleted:
+    #   [webpack-cli] Error: Cannot find module './core.json'
+    # Missing (observed on rancher-local; image digest is unchanged, so the defect
+    # depends on which copy of the mutable tag was pulled): webpack-cli's
+    # is-core-module/core.json and resolve/lib/core.{js,json}. Both are core-module
+    # tables, so the entrypoint rebuilds them from the Node build in the image before
+    # starting the operator. Idempotent: an intact image is left untouched.
+    jspolicy:
+      command:
+        - /bin/sh
+        - -c
+        - |
+          set -e
+          NM=/usr/local/lib/node_modules/webpack-cli/node_modules
+          if [ ! -f "$NM/is-core-module/core.json" ]; then
+            echo "jspolicy-entrypoint: restoring $NM/is-core-module/core.json" >&2
+            node -e 'var o={};require("module").builtinModules.forEach(function(m){o[m]=true});require("fs").writeFileSync(process.argv[1],JSON.stringify(o))' "$NM/is-core-module/core.json"
+          fi
+          if [ ! -f "$NM/resolve/lib/core.js" ]; then
+            echo "jspolicy-entrypoint: restoring $NM/resolve/lib/core.js" >&2
+            printf '%s\n' \
+              'var core = {};' \
+              'require("module").builtinModules.forEach(function (m) { core[m] = true; });' \
+              'module.exports = core;' \
+              > "$NM/resolve/lib/core.js"
+          fi
+          exec /jspolicy
 
   valuesFrom:
   - secretKeyRef:
