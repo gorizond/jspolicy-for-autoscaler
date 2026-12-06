@@ -10,20 +10,23 @@ spec:
     // Installs cluster-autoscaler for a newly provisioned cluster.
     //
     // Trigger: Rancher creates a user with principalId
-    //   system://provisioning/<namespace>/<clusterName>
-    // The policy inspects the provisioning cluster:
-    //   * RKE2 clusters have spec.rkeConfig.machinePools  -> cloudProvider=rancher
-    //   * CAPI clusters -> cloudProvider=clusterapi
+    //   system://provisioning/<namespace>/<rancherClusterID>
+    // The policy inspects the management Cluster object:
+    //   * Turtles-managed CAPI clusters carry the labels
+    //       cluster-api.cattle.io/capi-cluster-owner:    <capi cluster name>
+    //       cluster-api.cattle.io/capi-cluster-owner-ns: <capi namespace>
+    //     -> cloudProvider=clusterapi (works for CAPH, CAPA, CAPV or any other
+    //        infrastructure provider: only the cluster.x-k8s.io API is used);
+    //   * RKE2 clusters have spec.rkeConfig.machinePools -> cloudProvider=rancher.
     //
-    // The CAPI branch is infrastructure-provider agnostic: it works for CAPH, CAPA,
-    // CAPV or any other provider, because it only relies on the cluster.x-k8s.io
-    // MachineDeployment/Machine API and on the workload kubeconfig.
-    // A cluster is treated as CAPI when it carries the Turtles ownership annotation
-    // (cluster-api.cattle.io/capi-cluster-owner) or when it has no RKE2 machinePools.
+    // Clusters labelled bastion.io/caph-autoscaler: enabled are managed by GitOps
+    // (Fleet bundle capi/autoscaler) and are skipped by this policy.
     //
     // For CAPI clusters the autoscaler runs in the management cluster:
-    //   - in-cluster credentials are used for MachineDeployments/Machines in <namespace>;
+    //   - in-cluster credentials are used for MachineDeployments/Machines in <capi namespace>;
     //   - --kubeconfig points to the workload cluster (nodes and pods);
+    //   - leader election happens in the workload cluster (kube-system), because the
+    //     management namespace does not exist there;
     //   - RBAC Role/RoleBinding grants the chart ServiceAccount access to
     //     machines, machinedeployments, machinesets and clusters.
 
@@ -35,34 +38,54 @@ spec:
 
     const parts = provisioningPrincipal.split("/");
     const namespace = parts[3];
-    const clusterName = parts[4];
+    const rancherClusterID = parts[4];
 
-    // server-url is only needed for the Rancher provider.
-    const serverURL = get("Setting", "management.cattle.io/v3", "server-url");
-
+    // CAPI clusters are identified by the Turtles ownership labels on the
+    // management Cluster object. The CAPI cluster name and namespace may differ
+    // from the Rancher ID/namespace (Rancher uses its own c-xxxx IDs).
     let isCAPI = false;
+    let capiName = "";
+    let capiNamespace = namespace;
+    let skip = false;
     try {
-      const provisioningCluster = get(
-        "Cluster",
-        "provisioning.cattle.io/v1",
-        namespace + "/" + clusterName
-      );
-      if (provisioningCluster) {
-        const pools =
-          provisioningCluster.spec &&
-          provisioningCluster.spec.rkeConfig &&
-          provisioningCluster.spec.rkeConfig.machinePools;
-        const annotations =
-          (provisioningCluster.metadata && provisioningCluster.metadata.annotations) || {};
-        const capiOwner = annotations["cluster-api.cattle.io/capi-cluster-owner"];
-        isCAPI = !!capiOwner || !pools || pools.length === 0;
+      const mgmtCluster = get("Cluster", "management.cattle.io/v3", rancherClusterID);
+      if (mgmtCluster) {
+        const labels = (mgmtCluster.metadata && mgmtCluster.metadata.labels) || {};
+        capiName = labels["cluster-api.cattle.io/capi-cluster-owner"] || "";
+        capiNamespace = labels["cluster-api.cattle.io/capi-cluster-owner-ns"] || namespace;
+        isCAPI = !!capiName;
+        // GitOps-managed clusters install their own autoscaler (Fleet bundle).
+        skip = labels["bastion.io/caph-autoscaler"] === "enabled";
       }
     } catch (e) {
       isCAPI = false;
     }
 
+    if (skip) {
+      exit();
+    }
+
+    // RKE2 clusters have machinePools; CAPI clusters do not.
+    let hasPools = false;
+    try {
+      const provisioningCluster = get(
+        "Cluster",
+        "provisioning.cattle.io/v1",
+        namespace + "/" + rancherClusterID
+      );
+      const pools =
+        provisioningCluster &&
+        provisioningCluster.spec &&
+        provisioningCluster.spec.rkeConfig &&
+        provisioningCluster.spec.rkeConfig.machinePools;
+      hasPools = !!(pools && pools.length);
+    } catch (e) {
+      hasPools = false;
+    }
+    isCAPI = isCAPI || !hasPools;
+
     const values = {
-      "extraVolumeSecrets.kubeconfig.name": clusterName + "-kubeconfig",
+      "extraVolumeSecrets.kubeconfig.name": rancherClusterID + "-kubeconfig",
       "extraVolumeSecrets.kubeconfig.mountPath": "/etc/kubeconfig",
       "extraArgs.kubeconfig": "/etc/kubeconfig/value",
       "extraArgs.balance-similar-node-groups": "true",
@@ -78,18 +101,24 @@ spec:
     };
 
     if (isCAPI) {
+      // Release name stays <rancherClusterID>-autoscaler; the chart names its
+      // ServiceAccount <release>-<cloudProvider>-cluster-autoscaler.
+      const serviceAccount = rancherClusterID + "-autoscaler-clusterapi-cluster-autoscaler";
+
       values["cloudProvider"] = "clusterapi";
-      values["autoDiscovery.clusterName"] = clusterName;
-      values["extraArgs.namespace"] = namespace;
+      values["autoDiscovery.clusterName"] = capiName;
+      values["extraArgs.namespace"] = "kube-system";
       values["extraArgs.clusterapi-cloud-config-authoritative"] = "true";
+      values["extraArgs.leader-elect-resource-namespace"] = "kube-system";
+      values["extraArgs.leader-elect-resource-name"] = "cluster-autoscaler-capi";
       values["extraArgs.node-group-auto-discovery"] =
-        "clusterapi:namespace=" + namespace + ",clusterName=" + clusterName;
+        "clusterapi:namespace=" + capiNamespace + ",clusterName=" + capiName;
 
       // Role: read and scale MachineDeployments, delete Machines.
       values["extraObjects[0].apiVersion"] = "rbac.authorization.k8s.io/v1";
       values["extraObjects[0].kind"] = "Role";
-      values["extraObjects[0].metadata.name"] = clusterName + "-autoscaler-capi-machines";
-      values["extraObjects[0].metadata.namespace"] = namespace;
+      values["extraObjects[0].metadata.name"] = rancherClusterID + "-autoscaler-capi-machines";
+      values["extraObjects[0].metadata.namespace"] = capiNamespace;
       values["extraObjects[0].rules[0].apiGroups[0]"] = "cluster.x-k8s.io";
       values["extraObjects[0].rules[0].resources[0]"] = "machines";
       values["extraObjects[0].rules[0].resources[1]"] = "machinedeployments";
@@ -101,42 +130,59 @@ spec:
       values["extraObjects[0].rules[0].verbs[3]"] = "update";
       values["extraObjects[0].rules[0].verbs[4]"] = "patch";
 
+      // Scale-from-zero needs the provider machine templates and bootstrap
+      // templates; keep the rule provider-agnostic (any infrastructure provider).
+      values["extraObjects[0].rules[1].apiGroups[0]"] = "infrastructure.cluster.x-k8s.io";
+      values["extraObjects[0].rules[1].resources[0]"] = "*";
+      values["extraObjects[0].rules[1].verbs[0]"] = "get";
+      values["extraObjects[0].rules[1].verbs[1]"] = "list";
+      values["extraObjects[0].rules[1].verbs[2]"] = "watch";
+
+      values["extraObjects[0].rules[2].apiGroups[0]"] = "bootstrap.cluster.x-k8s.io";
+      values["extraObjects[0].rules[2].resources[0]"] = "*";
+      values["extraObjects[0].rules[2].verbs[0]"] = "get";
+      values["extraObjects[0].rules[2].verbs[1]"] = "list";
+      values["extraObjects[0].rules[2].verbs[2]"] = "watch";
+
       values["extraObjects[1].apiVersion"] = "rbac.authorization.k8s.io/v1";
       values["extraObjects[1].kind"] = "RoleBinding";
-      values["extraObjects[1].metadata.name"] = clusterName + "-autoscaler-capi-machines";
-      values["extraObjects[1].metadata.namespace"] = namespace;
+      values["extraObjects[1].metadata.name"] = rancherClusterID + "-autoscaler-capi-machines";
+      values["extraObjects[1].metadata.namespace"] = capiNamespace;
       values["extraObjects[1].subjects[0].kind"] = "ServiceAccount";
-      values["extraObjects[1].subjects[0].name"] =
-        clusterName + "-autoscaler-rancher-cluster-autoscaler";
+      values["extraObjects[1].subjects[0].name"] = serviceAccount;
       values["extraObjects[1].subjects[0].namespace"] = namespace;
       values["extraObjects[1].roleRef.kind"] = "Role";
-      values["extraObjects[1].roleRef.name"] = clusterName + "-autoscaler-capi-machines";
+      values["extraObjects[1].roleRef.name"] = rancherClusterID + "-autoscaler-capi-machines";
       values["extraObjects[1].roleRef.apiGroup"] = "rbac.authorization.k8s.io";
     } else {
+      const serverURL = get("Setting", "management.cattle.io/v3", "server-url");
+
       values["cloudProvider"] = "rancher";
       values["cloudConfigPath"] = "/etc/cluster-autoscaler/config.yaml";
-      values["autoDiscovery.clusterName"] = clusterName;
+      values["autoDiscovery.clusterName"] = rancherClusterID;
       values["extraArgs.namespace"] = "kube-system";
-      values["extraEnvSecrets.RANCHER_TOKEN.name"] = clusterName + "-kubeconfig";
+      values["extraEnvSecrets.RANCHER_TOKEN.name"] = rancherClusterID + "-kubeconfig";
       values["extraEnvSecrets.RANCHER_TOKEN.key"] = "token";
-      values["extraVolumeSecrets.config.name"] = clusterName + "-autoscaler";
+      values["extraVolumeSecrets.config.name"] = rancherClusterID + "-autoscaler";
       values["extraVolumeSecrets.config.mountPath"] = "/etc/cluster-autoscaler";
+      values["extraArgs.node-group-auto-discovery"] = "clusterapi:clusterName=" + rancherClusterID;
+      // Kept from the original policy for backward compatibility with RKE2 clusters
+      // such as poligon (machinePools + autoscalingMinSize/MaxSize + capacity annotations).
       values["extraArgs.clusterapi-cloud-config-authoritative"] = "true";
-      values["extraArgs.node-group-auto-discovery"] = "clusterapi:clusterName=" + clusterName;
 
       // Rancher provider reads machine pools through the Rancher API.
       values["extraObjects[0].apiVersion"] = "v1";
       values["extraObjects[0].kind"] = "Secret";
-      values["extraObjects[0].metadata.name"] = clusterName + "-autoscaler";
+      values["extraObjects[0].metadata.name"] = rancherClusterID + "-autoscaler";
       values["extraObjects[0].type"] = "Opaque";
       values["extraObjects[0].stringData.config\\.yaml"] =
         "url: " + serverURL.value +
-        "\ntoken: token\nclusterName: " + clusterName +
+        "\ntoken: token\nclusterName: " + rancherClusterID +
         "\nclusterNamespace: " + namespace;
 
       values["extraObjects[1].apiVersion"] = "rbac.authorization.k8s.io/v1";
       values["extraObjects[1].kind"] = "Role";
-      values["extraObjects[1].metadata.name"] = clusterName + "-autoscaler-machines-reader";
+      values["extraObjects[1].metadata.name"] = rancherClusterID + "-autoscaler-machines-reader";
       values["extraObjects[1].metadata.namespace"] = namespace;
       values["extraObjects[1].rules[0].apiGroups[0]"] = "cluster.x-k8s.io";
       values["extraObjects[1].rules[0].resources[0]"] = "machines";
@@ -144,15 +190,24 @@ spec:
       values["extraObjects[1].rules[0].verbs[1]"] = "list";
       values["extraObjects[1].rules[0].verbs[2]"] = "watch";
 
+      // Rancher provider also reads/updates machine pools through the Rancher API.
+      values["extraObjects[1].rules[1].apiGroups[0]"] = "provisioning.cattle.io";
+      values["extraObjects[1].rules[1].resources[0]"] = "clusters";
+      values["extraObjects[1].rules[1].verbs[0]"] = "get";
+      values["extraObjects[1].rules[1].verbs[1]"] = "list";
+      values["extraObjects[1].rules[1].verbs[2]"] = "watch";
+      values["extraObjects[1].rules[1].verbs[3]"] = "update";
+      values["extraObjects[1].rules[1].verbs[4]"] = "patch";
+
       values["extraObjects[2].apiVersion"] = "rbac.authorization.k8s.io/v1";
       values["extraObjects[2].kind"] = "RoleBinding";
-      values["extraObjects[2].metadata.name"] = clusterName + "-autoscaler-machines";
+      values["extraObjects[2].metadata.name"] = rancherClusterID + "-autoscaler-machines";
       values["extraObjects[2].metadata.namespace"] = namespace;
       values["extraObjects[2].subjects[0].kind"] = "User";
       values["extraObjects[2].subjects[0].name"] = request.object.metadata.name;
       values["extraObjects[2].subjects[0].apiGroup"] = "rbac.authorization.k8s.io";
       values["extraObjects[2].roleRef.kind"] = "Role";
-      values["extraObjects[2].roleRef.name"] = clusterName + "-autoscaler-machines-reader";
+      values["extraObjects[2].roleRef.name"] = rancherClusterID + "-autoscaler-machines-reader";
       values["extraObjects[2].roleRef.apiGroup"] = "rbac.authorization.k8s.io";
     }
 
@@ -160,7 +215,7 @@ spec:
       apiVersion: "helm.cattle.io/v1",
       kind: "HelmChart",
       metadata: {
-        name: clusterName + "-autoscaler",
+        name: rancherClusterID + "-autoscaler",
         namespace: namespace
       },
       spec: {
