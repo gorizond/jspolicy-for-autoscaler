@@ -130,6 +130,20 @@ spec:
       values["extraObjects[0].rules[0].verbs[3]"] = "update";
       values["extraObjects[0].rules[0].verbs[4]"] = "patch";
 
+      // Scale-from-zero needs the provider machine templates and bootstrap
+      // templates; keep the rule provider-agnostic (any infrastructure provider).
+      values["extraObjects[0].rules[1].apiGroups[0]"] = "infrastructure.cluster.x-k8s.io";
+      values["extraObjects[0].rules[1].resources[0]"] = "*";
+      values["extraObjects[0].rules[1].verbs[0]"] = "get";
+      values["extraObjects[0].rules[1].verbs[1]"] = "list";
+      values["extraObjects[0].rules[1].verbs[2]"] = "watch";
+
+      values["extraObjects[0].rules[2].apiGroups[0]"] = "bootstrap.cluster.x-k8s.io";
+      values["extraObjects[0].rules[2].resources[0]"] = "*";
+      values["extraObjects[0].rules[2].verbs[0]"] = "get";
+      values["extraObjects[0].rules[2].verbs[1]"] = "list";
+      values["extraObjects[0].rules[2].verbs[2]"] = "watch";
+
       values["extraObjects[1].apiVersion"] = "rbac.authorization.k8s.io/v1";
       values["extraObjects[1].kind"] = "RoleBinding";
       values["extraObjects[1].metadata.name"] = rancherClusterID + "-autoscaler-capi-machines";
