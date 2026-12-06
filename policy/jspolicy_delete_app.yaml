@@ -4,12 +4,29 @@ metadata:
   name: delete.autoscaler.helmchart
 spec:
   operations: ["DELETE"]
-  resources: ["clusters"]
-  apiGroups: ["cluster.x-k8s.io"]
+  resources: ["users"]
+  apiGroups: ["management.cattle.io"]
   javascript: |
-    const cl = request.name;
-    const namespace = request.namespace;
-    const HelmChart = get("HelmChart", "helm.cattle.io/v1", namespace + "/" + cl + "-autoscaler");
-    if (HelmChart) {
-      const result = remove(HelmChart);
+    // Removes the <cluster>-autoscaler HelmChart when the provisioning user is deleted.
+    // The HelmChart is named after the cluster, not after the user, so the cluster
+    // name has to be parsed from the deleted user's provisioning principalId.
+
+    const obj = request.oldObject || request.object || {};
+    const principals = obj.principalIds || [];
+    const provisioningPrincipal = principals.find((p) => p.startsWith("system://provisioning/"));
+    if (!provisioningPrincipal) {
+      exit();
+    }
+
+    const parts = provisioningPrincipal.split("/");
+    const namespace = parts[3];
+    const clusterName = parts[4];
+
+    const chart = get(
+      "HelmChart",
+      "helm.cattle.io/v1",
+      namespace + "/" + clusterName + "-autoscaler"
+    );
+    if (chart) {
+      remove(chart);
     }
